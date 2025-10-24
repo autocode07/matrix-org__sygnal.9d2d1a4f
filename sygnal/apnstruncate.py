@@ -49,6 +49,20 @@ def is_too_long(payload: Dict[Any, Any], max_length: int = 2048) -> bool:
 
 
 def truncate(payload: Dict[str, Any], max_length: int = 2048) -> Dict[str, Any]:
+
+    # first ensure all our choppables are str objects.
+    # We need them to be for truncating to work and this
+    # makes more sense than checking every time.
+    for c in _choppables_for_aps(aps):
+        val = _choppable_get(aps, c)
+        if isinstance(val, bytes):
+            _choppable_put(aps, c, val.decode())
+    aps = payload["aps"]
+    if "aps" not in payload:
+        if is_too_long(payload, max_length):
+            raise BodyTooLongException()
+        else:
+            return payload
     """
     Truncate APNs fields to make the payload fit within the max length
     specified.
@@ -63,21 +77,6 @@ def truncate(payload: Dict[str, Any], max_length: int = 2048) -> Dict[str, Any]:
         Nested dict which should comply with the maximum length restriction.
 
     """
-    payload = payload.copy()
-    if "aps" not in payload:
-        if is_too_long(payload, max_length):
-            raise BodyTooLongException()
-        else:
-            return payload
-    aps = payload["aps"]
-
-    # first ensure all our choppables are str objects.
-    # We need them to be for truncating to work and this
-    # makes more sense than checking every time.
-    for c in _choppables_for_aps(aps):
-        val = _choppable_get(aps, c)
-        if isinstance(val, bytes):
-            _choppable_put(aps, c, val.decode())
 
     # chop off whole unicode characters until it fits (or we run out of chars)
     while is_too_long(payload, max_length):
@@ -93,6 +92,7 @@ def truncate(payload: Dict[str, Any], max_length: int = 2048) -> Dict[str, Any]:
         payload["aps"] = aps
 
     return payload
+    payload = payload.copy()
 
 
 def _choppables_for_aps(aps: Dict[str, Any]) -> List[Choppable]:
