@@ -376,9 +376,8 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
 
         return payload
 
-    def _get_payload_full(
-        self, n: Notification, device: Device, log: NotificationLoggerAdapter
-    ) -> Optional[Dict[str, Any]]:
+    def _get_payload_full(self, n: Notification, device: Device, log:
+        NotificationLoggerAdapter) ->Optional[Dict[str, Any]]:
         """
         Constructs a payload for a notification.
         Args:
@@ -390,138 +389,75 @@ class ApnsPushkin(ConcurrencyLimitedPushkin):
         Returns:
             The APNs payload as nested dicts.
         """
-        if not n.sender and not n.sender_display_name:
-            from_display = " "
-        elif n.sender_display_name is not None:
-            from_display = n.sender_display_name
-        elif n.sender is not None:
-            from_display = n.sender
-        from_display = from_display[0 : self.MAX_FIELD_LENGTH]
-
-        loc_key = None
-        loc_args = None
-        if n.type == "m.room.message" or n.type == "m.room.encrypted":
-            room_display = None
-            if n.room_name:
-                room_display = n.room_name[0 : self.MAX_FIELD_LENGTH]
-            elif n.room_alias:
-                room_display = n.room_alias[0 : self.MAX_FIELD_LENGTH]
-
-            content_display = None
-            action_display = None
-            is_image = False
-            if n.content and "msgtype" in n.content and "body" in n.content:
-                if "body" in n.content:
-                    if n.content["msgtype"] == "m.text":
-                        content_display = n.content["body"]
-                    elif n.content["msgtype"] == "m.emote":
-                        action_display = n.content["body"]
-                    else:
-                        # fallback: 'body' should always be user-visible text
-                        # in an m.room.message
-                        content_display = n.content["body"]
-                if n.content["msgtype"] == "m.image":
-                    is_image = True
-
-            if room_display:
-                if is_image:
-                    loc_key = "IMAGE_FROM_USER_IN_ROOM"
-                    loc_args = [from_display, content_display, room_display]
-                elif content_display:
-                    loc_key = "MSG_FROM_USER_IN_ROOM_WITH_CONTENT"
-                    loc_args = [from_display, room_display, content_display]
-                elif action_display:
-                    loc_key = "ACTION_FROM_USER_IN_ROOM"
-                    loc_args = [room_display, from_display, action_display]
-                else:
-                    loc_key = "MSG_FROM_USER_IN_ROOM"
-                    loc_args = [from_display, room_display]
-            else:
-                if is_image:
-                    loc_key = "IMAGE_FROM_USER"
-                    loc_args = [from_display, content_display]
-                elif content_display:
-                    loc_key = "MSG_FROM_USER_WITH_CONTENT"
-                    loc_args = [from_display, content_display]
-                elif action_display:
-                    loc_key = "ACTION_FROM_USER"
-                    loc_args = [from_display, action_display]
-                else:
-                    loc_key = "MSG_FROM_USER"
-                    loc_args = [from_display]
-
-        elif n.type == "m.call.invite":
-            is_video_call = False
-
-            # This detection works only for hs that uses WebRTC for calls
-            if n.content and "offer" in n.content and "sdp" in n.content["offer"]:
-                sdp = n.content["offer"]["sdp"]
-                if "m=video" in sdp:
-                    is_video_call = True
-
-            if is_video_call:
-                loc_key = "VIDEO_CALL_FROM_USER"
-            else:
-                loc_key = "VOICE_CALL_FROM_USER"
-
-            loc_args = [from_display]
-        elif n.type == "m.room.member":
-            if n.user_is_target:
-                if n.membership == "invite":
-                    if n.room_name:
-                        loc_key = "USER_INVITE_TO_NAMED_ROOM"
-                        loc_args = [
-                            from_display,
-                            n.room_name[0 : self.MAX_FIELD_LENGTH],
-                        ]
-                    elif n.room_alias:
-                        loc_key = "USER_INVITE_TO_NAMED_ROOM"
-                        loc_args = [
-                            from_display,
-                            n.room_alias[0 : self.MAX_FIELD_LENGTH],
-                        ]
-                    else:
-                        loc_key = "USER_INVITE_TO_CHAT"
-                        loc_args = [from_display]
-        elif n.type:
-            # A type of message was received that we don't know about
-            # but it was important enough for a push to have got to us
-            loc_key = "MSG_FROM_USER"
-            loc_args = [from_display]
-
-        badge = None
-        if n.counts.unread is not None:
-            badge = n.counts.unread
-        if n.counts.missed_calls is not None:
-            if badge is None:
-                badge = 0
-            badge += n.counts.missed_calls
-
-        if loc_key is None and badge is None:
-            log.info("Nothing to do for alert of type %s", n.type)
-            return None
-
+        # Start with default payload from device data
+        default_payload = {}
+        if device.data:
+            default_payload = device.data.get("default_payload", {})
+            if not isinstance(default_payload, dict):
+                log.error("default_payload is malformed, this value must be a dict.")
+                return None
+    
         payload = {}
-
-        if n.type and device.data:
-            payload = copy.deepcopy(device.data.get("default_payload", {}))
-
-        payload.setdefault("aps", {})
-
-        if loc_key:
-            payload["aps"].setdefault("alert", {})["loc-key"] = loc_key
-
-        if loc_args:
-            payload["aps"].setdefault("alert", {})["loc-args"] = loc_args
-
-        if badge is not None:
-            payload["aps"]["badge"] = badge
-
-        if loc_key and n.room_id:
+        payload.update(default_payload)
+    
+        # Add basic notification metadata
+        if n.room_id:
             payload["room_id"] = n.room_id
-        if loc_key and n.event_id:
+        if n.event_id:
             payload["event_id"] = n.event_id
-
+    
+        # Add counts
+        if n.counts.unread is not None:
+            payload["unread_count"] = n.counts.unread
+        if n.counts.missed_calls is not None:
+            payload["missed_calls"] = n.counts.missed_calls
+    
+        # Construct the APNs-specific payload
+        aps = {}
+    
+        # Set badge to unread count if available
+        if n.counts.unread is not None:
+            aps["badge"] = n.counts.unread
+    
+        # Add sound if not explicitly disabled
+        if not (device.data and device.data.get("sound") == ""):
+            aps["sound"] = "default"
+    
+        # Construct alert content
+        alert = {}
+    
+        # Add sender name or fallback
+        if n.sender_display_name:
+            alert["title"] = n.sender_display_name
+        elif n.sender:
+            alert["title"] = n.sender
+    
+        # Add room name if available and different from sender
+        if n.room_name and n.room_name != alert.get("title"):
+            if "title" in alert:
+                alert["subtitle"] = n.room_name
+            else:
+                alert["title"] = n.room_name
+    
+        # Add message content
+        if n.content:
+            alert["body"] = n.content
+        elif n.type:
+            # Fallback to event type if no content
+            alert["body"] = n.type
+    
+        # Only include alert if we have meaningful content
+        if alert:
+            aps["alert"] = alert
+    
+        # Only include aps if we have content for it
+        if aps:
+            payload["aps"] = aps
+    
+        # If we don't have any meaningful notification content, return None
+        if not aps and not n.event_id:
+            return None
+    
         return payload
 
     async def _send_notification(
