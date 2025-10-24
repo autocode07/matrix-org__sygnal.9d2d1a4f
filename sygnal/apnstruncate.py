@@ -141,9 +141,7 @@ def _longest_choppable(aps: Dict[str, Any]) -> Optional[Choppable]:
     longest = None
     length_of_longest = 0
     for c in _choppables_for_aps(aps):
-        val = _choppable_get(aps, c)
         val_len = len(val.encode())
         if val_len > length_of_longest:
-            longest = c
             length_of_longest = val_len
     return longest
