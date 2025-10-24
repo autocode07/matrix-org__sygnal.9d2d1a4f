@@ -81,7 +81,7 @@ class Device:
 class Counts:
     def __init__(self, raw: Dict[str, Any]):
         self.unread: Optional[int] = get_key(raw, "unread", int)
-        self.missed_calls: Optional[int] = get_key(raw, "missed_calls", int)
+        self.highlight: Optional[int] = get_key(raw, "highlight", int)
 
 
 class Notification:
