@@ -59,36 +59,6 @@ class ProxyAgent(_AgentBase):
             non-persistent pool instance will be created.
     """
 
-    def __init__(
-        self,
-        reactor,
-        contextFactory=BrowserLikePolicyForHTTPS(),
-        connectTimeout=None,
-        bindAddress=None,
-        pool=None,
-        proxy_url_str: Optional[str] = None,
-    ):
-        _AgentBase.__init__(self, reactor, pool)
-
-        self._endpoint_kwargs = {}
-        if connectTimeout is not None:
-            self._endpoint_kwargs["timeout"] = connectTimeout
-        if bindAddress is not None:
-            self._endpoint_kwargs["bindAddress"] = bindAddress
-
-        if proxy_url_str is not None:
-            parsed_url = decompose_http_proxy_url(proxy_url_str)
-            self._proxy_auth = parsed_url.credentials
-
-            self.proxy_endpoint = HostnameEndpoint(
-                reactor, parsed_url.hostname, parsed_url.port, **self._endpoint_kwargs
-            )  # type: Optional[HostnameEndpoint]
-        else:
-            self.proxy_endpoint = None
-
-        self._policy_for_https = contextFactory
-        self._reactor = reactor
-
     def request(self, method, uri, headers=None, bodyProducer=None):
         """
         Issue a request to the server indicated by the given uri.
