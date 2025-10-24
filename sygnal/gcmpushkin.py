@@ -107,6 +107,140 @@ class GcmPushkin(ConcurrencyLimitedPushkin):
         "max_connections",
     } | ConcurrencyLimitedPushkin.UNDERSTOOD_CONFIG_FIELDS
 
+    async def _dispatch_notification_unlimited(
+        self, n: Notification, device: Device, context: NotificationContext
+    ) -> List[str]:
+        log = NotificationLoggerAdapter(logger, {"request_id": context.request_id})
+
+        # `_dispatch_notification_unlimited` gets called once for each device in the
+        # `Notification` with a matching app ID. We do something a little dirty and
+        # perform all of our dispatches the first time we get called for a
+        # `Notification` and do nothing for the rest of the times we get called.
+        pushkeys = [
+            device.pushkey for device in n.devices if self.handles_appid(device.app_id)
+        ]
+        # `pushkeys` ought to never be empty here. At the very least it should contain
+        # `device`'s pushkey.
+
+        if pushkeys[0] != device.pushkey:
+            # We've already been asked to dispatch for this `Notification` and have
+            # previously sent out the notification to all devices.
+            return []
+
+        # The pushkey is kind of secret because you can use it to send push
+        # to someone.
+        # span_tags = {"pushkeys": pushkeys}
+        span_tags = {"gcm_num_devices": len(pushkeys)}
+
+        with self.sygnal.tracer.start_span(
+            "gcm_dispatch", tags=span_tags, child_of=context.opentracing_span
+        ) as span_parent:
+            # TODO: Implement collapse_key to queue only one message per room.
+            failed: List[str] = []
+
+            data = GcmPushkin._build_data(n, device)
+
+            # Reject pushkey if default_payload is misconfigured
+            if data is None:
+                failed.append(device.pushkey)
+
+            headers = {
+                "User-Agent": ["sygnal"],
+                "Content-Type": ["application/json"],
+                "Authorization": ["key=%s" % (self.api_key,)],
+            }
+
+            body = self.base_request_body.copy()
+            body["data"] = data
+            body["priority"] = "normal" if n.prio == "low" else "high"
+
+            for retry_number in range(0, MAX_TRIES):
+                if len(pushkeys) == 1:
+                    body["to"] = pushkeys[0]
+                else:
+                    body["registration_ids"] = pushkeys
+
+                log.info("Sending (attempt %i) => %r", retry_number, pushkeys)
+
+                try:
+                    span_tags = {"retry_num": retry_number}
+
+                    with self.sygnal.tracer.start_span(
+                        "gcm_dispatch_try", tags=span_tags, child_of=span_parent
+                    ) as span:
+                        new_failed, new_pushkeys = await self._request_dispatch(
+                            n, log, body, headers, pushkeys, span
+                        )
+                    pushkeys = new_pushkeys
+                    failed += new_failed
+
+                    if len(pushkeys) == 0:
+                        break
+                except TemporaryNotificationDispatchException as exc:
+                    retry_delay = RETRY_DELAY_BASE * (2 ** retry_number)
+                    if exc.custom_retry_delay is not None:
+                        retry_delay = exc.custom_retry_delay
+
+                    log.warning(
+                        "Temporary failure, will retry in %d seconds",
+                        retry_delay,
+                        exc_info=True,
+                    )
+
+                    span_parent.log_kv(
+                        {"event": "temporary_fail", "retrying_in": retry_delay}
+                    )
+
+                    await twisted_sleep(
+                        retry_delay, twisted_reactor=self.sygnal.reactor
+                    )
+
+            if len(pushkeys) > 0:
+                log.info("Gave up retrying reg IDs: %r", pushkeys)
+            # Count the number of failed devices.
+            span_parent.set_tag("gcm_num_failed", len(failed))
+            return failed
+
+    async def _perform_http_request(
+        self, body: Dict, headers: Dict[AnyStr, List[AnyStr]]
+    ) -> Tuple[IResponse, str]:
+        """
+        Perform an HTTP request to the FCM server with the body and headers
+        specified.
+        Args:
+            body: Body. Will be JSON-encoded.
+            headers: HTTP Headers.
+
+        Returns:
+
+        """
+        body_producer = FileBodyProducer(BytesIO(json.dumps(body).encode()))
+
+        # we use the semaphore to actually limit the number of concurrent
+        # requests, since the HTTPConnectionPool will actually just lead to more
+        # requests being created but not pooled – it does not perform limiting.
+        with QUEUE_TIME_HISTOGRAM.time():
+            with PENDING_REQUESTS_GAUGE.track_inprogress():
+                await self.connection_semaphore.acquire()
+
+        try:
+            with SEND_TIME_HISTOGRAM.time():
+                with ACTIVE_REQUESTS_GAUGE.track_inprogress():
+                    response = await self.http_agent.request(
+                        b"POST",
+                        GCM_URL,
+                        headers=Headers(headers),
+                        bodyProducer=body_producer,
+                    )
+                    response_text = (await readBody(response)).decode()
+        except Exception as exception:
+            raise TemporaryNotificationDispatchException(
+                "GCM request failure"
+            ) from exception
+        finally:
+            self.connection_semaphore.release()
+        return response, response_text
+
     def __init__(self, name: str, sygnal: "Sygnal", config: Dict[str, Any]) -> None:
         super().__init__(name, sygnal, config)
 
@@ -163,46 +297,6 @@ class GcmPushkin(ConcurrencyLimitedPushkin):
             an instance of this Pushkin
         """
         return cls(name, sygnal, config)
-
-    async def _perform_http_request(
-        self, body: Dict, headers: Dict[AnyStr, List[AnyStr]]
-    ) -> Tuple[IResponse, str]:
-        """
-        Perform an HTTP request to the FCM server with the body and headers
-        specified.
-        Args:
-            body: Body. Will be JSON-encoded.
-            headers: HTTP Headers.
-
-        Returns:
-
-        """
-        body_producer = FileBodyProducer(BytesIO(json.dumps(body).encode()))
-
-        # we use the semaphore to actually limit the number of concurrent
-        # requests, since the HTTPConnectionPool will actually just lead to more
-        # requests being created but not pooled – it does not perform limiting.
-        with QUEUE_TIME_HISTOGRAM.time():
-            with PENDING_REQUESTS_GAUGE.track_inprogress():
-                await self.connection_semaphore.acquire()
-
-        try:
-            with SEND_TIME_HISTOGRAM.time():
-                with ACTIVE_REQUESTS_GAUGE.track_inprogress():
-                    response = await self.http_agent.request(
-                        b"POST",
-                        GCM_URL,
-                        headers=Headers(headers),
-                        bodyProducer=body_producer,
-                    )
-                    response_text = (await readBody(response)).decode()
-        except Exception as exception:
-            raise TemporaryNotificationDispatchException(
-                "GCM request failure"
-            ) from exception
-        finally:
-            self.connection_semaphore.release()
-        return response, response_text
 
     async def _request_dispatch(
         self,
@@ -318,100 +412,6 @@ class GcmPushkin(ConcurrencyLimitedPushkin):
             raise NotificationDispatchException(
                 f"Unknown GCM response code {response.code}"
             )
-
-    async def _dispatch_notification_unlimited(
-        self, n: Notification, device: Device, context: NotificationContext
-    ) -> List[str]:
-        log = NotificationLoggerAdapter(logger, {"request_id": context.request_id})
-
-        # `_dispatch_notification_unlimited` gets called once for each device in the
-        # `Notification` with a matching app ID. We do something a little dirty and
-        # perform all of our dispatches the first time we get called for a
-        # `Notification` and do nothing for the rest of the times we get called.
-        pushkeys = [
-            device.pushkey for device in n.devices if self.handles_appid(device.app_id)
-        ]
-        # `pushkeys` ought to never be empty here. At the very least it should contain
-        # `device`'s pushkey.
-
-        if pushkeys[0] != device.pushkey:
-            # We've already been asked to dispatch for this `Notification` and have
-            # previously sent out the notification to all devices.
-            return []
-
-        # The pushkey is kind of secret because you can use it to send push
-        # to someone.
-        # span_tags = {"pushkeys": pushkeys}
-        span_tags = {"gcm_num_devices": len(pushkeys)}
-
-        with self.sygnal.tracer.start_span(
-            "gcm_dispatch", tags=span_tags, child_of=context.opentracing_span
-        ) as span_parent:
-            # TODO: Implement collapse_key to queue only one message per room.
-            failed: List[str] = []
-
-            data = GcmPushkin._build_data(n, device)
-
-            # Reject pushkey if default_payload is misconfigured
-            if data is None:
-                failed.append(device.pushkey)
-
-            headers = {
-                "User-Agent": ["sygnal"],
-                "Content-Type": ["application/json"],
-                "Authorization": ["key=%s" % (self.api_key,)],
-            }
-
-            body = self.base_request_body.copy()
-            body["data"] = data
-            body["priority"] = "normal" if n.prio == "low" else "high"
-
-            for retry_number in range(0, MAX_TRIES):
-                if len(pushkeys) == 1:
-                    body["to"] = pushkeys[0]
-                else:
-                    body["registration_ids"] = pushkeys
-
-                log.info("Sending (attempt %i) => %r", retry_number, pushkeys)
-
-                try:
-                    span_tags = {"retry_num": retry_number}
-
-                    with self.sygnal.tracer.start_span(
-                        "gcm_dispatch_try", tags=span_tags, child_of=span_parent
-                    ) as span:
-                        new_failed, new_pushkeys = await self._request_dispatch(
-                            n, log, body, headers, pushkeys, span
-                        )
-                    pushkeys = new_pushkeys
-                    failed += new_failed
-
-                    if len(pushkeys) == 0:
-                        break
-                except TemporaryNotificationDispatchException as exc:
-                    retry_delay = RETRY_DELAY_BASE * (2 ** retry_number)
-                    if exc.custom_retry_delay is not None:
-                        retry_delay = exc.custom_retry_delay
-
-                    log.warning(
-                        "Temporary failure, will retry in %d seconds",
-                        retry_delay,
-                        exc_info=True,
-                    )
-
-                    span_parent.log_kv(
-                        {"event": "temporary_fail", "retrying_in": retry_delay}
-                    )
-
-                    await twisted_sleep(
-                        retry_delay, twisted_reactor=self.sygnal.reactor
-                    )
-
-            if len(pushkeys) > 0:
-                log.info("Gave up retrying reg IDs: %r", pushkeys)
-            # Count the number of failed devices.
-            span_parent.set_tag("gcm_num_failed", len(failed))
-            return failed
 
     @staticmethod
     def _build_data(n: Notification, device: Device) -> Optional[Dict[str, Any]]:
